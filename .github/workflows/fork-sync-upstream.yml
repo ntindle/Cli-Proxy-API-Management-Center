@@ -1,0 +1,187 @@
+name: fork-sync-upstream
+
+# Merges the latest upstream release into this fork once a week, checks that the fork still
+# passes `bun run verify`, pushes the merge, and publishes a new management.html release
+# (fork-release.yml). When the merge conflicts or the checks fail nothing is pushed and an issue
+# is opened instead. fate's factory-upstream-sync.timer also starts this every Monday, because
+# schedules in forks can run hours late or not at all.
+
+on:
+  schedule:
+    # Mondays 09:41 UTC.
+    - cron: "41 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: Upstream tag or branch to merge. Defaults to the latest upstream release tag.
+        required: false
+        type: string
+
+concurrency:
+  group: fork-sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  UPSTREAM_URL: https://github.com/router-for-me/Cli-Proxy-API-Management-Center.git
+  ISSUE_TITLE: Upstream sync needs attention
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      release: ${{ steps.decide.outputs.release }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.3'
+
+      - name: Merge upstream
+        id: merge
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch --quiet --no-tags "${UPSTREAM_URL}" '+refs/tags/v*:refs/tags/v*' '+refs/heads/main:refs/remotes/upstream/main'
+          target="${UPSTREAM_REF:-}"
+          if [[ -z "${target}" ]]; then
+            # Upstream releases are plain vX.Y.Z; suffixed tags are upstream's old -dev builds or
+            # this fork's own releases (v*-ntindle.*). sed -n 1p reads the whole list, so pipefail
+            # never sees a closed pipe.
+            target="$(git for-each-ref --sort=-v:refname --format='%(refname:short)' 'refs/tags/v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p)"
+          elif ! git rev-parse --verify --quiet "${target}^{commit}" >/dev/null; then
+            target="upstream/${target}"
+          fi
+          git rev-parse --verify --quiet "${target}^{commit}" >/dev/null || { echo "::error::unknown upstream ref ${target}"; exit 1; }
+          echo "target=${target}" >> "${GITHUB_OUTPUT}"
+
+          if git merge-base --is-ancestor "${target}" HEAD; then
+            echo "main already contains ${target}"
+            echo "merged=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          git merge --no-ff --no-commit "${target}" || true
+
+          # The workflow token cannot push changes to workflow files, and upstream's workflows are
+          # not changed here, so the workflows directory stays exactly as the fork had it.
+          git rm -r -q -f --cached --ignore-unmatch .github/workflows
+          rm -rf .github/workflows
+          git checkout HEAD -- .github/workflows
+
+          conflicts="$(git diff --name-only --diff-filter=U)"
+          if [[ -n "${conflicts}" ]]; then
+            {
+              echo "conflicts<<CONFLICTS_EOF"
+              echo "${conflicts}"
+              echo "CONFLICTS_EOF"
+            } >> "${GITHUB_OUTPUT}"
+            echo "::error::merging ${target} conflicts in: ${conflicts//$'\n'/, }"
+            git merge --abort || git reset --hard HEAD
+            exit 1
+          fi
+
+          git commit --quiet -m "Merge upstream ${target} into main"
+          echo "merged=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify the merge (tests, lint, build)
+        id: check
+        if: steps.merge.outputs.merged == 'true'
+        run: |
+          set -euo pipefail
+          bun install --frozen-lockfile
+          bun run verify
+
+      - name: Push
+        if: steps.merge.outputs.merged == 'true'
+        run: git push origin HEAD:main
+
+      - name: Decide whether to release
+        id: decide
+        env:
+          TARGET: ${{ steps.merge.outputs.target }}
+          MERGED: ${{ steps.merge.outputs.merged }}
+        run: |
+          set -euo pipefail
+          # Release after a merge, and also when main has no release for the upstream base yet
+          # (a first run, or a release run that failed after an earlier merge).
+          if [[ "${MERGED}" == "true" ]] || [[ -z "$(git tag --points-at HEAD --list 'v*-ntindle.*')" ]]; then
+            echo "release=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "release=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Open an issue when the sync cannot complete
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ steps.merge.outputs.target }}
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          body_file="$(mktemp)"
+          {
+            echo "The upstream sync could not merge \`${TARGET:-the latest upstream release}\` into \`main\`. Nothing was pushed and no release was published."
+            echo ""
+            if [[ -n "${CONFLICTS:-}" ]]; then
+              echo "The merge conflicts in:"
+              echo ""
+              while IFS= read -r file; do
+                [[ -n "${file}" ]] && echo "- \`${file}\`"
+              done <<< "${CONFLICTS}"
+            elif [[ "${CHECK_OUTCOME:-}" == "failure" ]]; then
+              echo "The merge was clean, but \`bun run verify\` failed afterwards."
+            else
+              echo "The run failed before or after the merge; see the log."
+            fi
+            echo ""
+            echo "Run: ${RUN_URL}"
+            echo ""
+            echo "To fix it locally:"
+            echo ""
+            echo '```bash'
+            echo "git fetch https://github.com/router-for-me/Cli-Proxy-API-Management-Center.git 'refs/tags/v*:refs/tags/v*'"
+            echo "git merge ${TARGET:-<upstream tag>}"
+            echo "git checkout HEAD -- .github/workflows"
+            echo "bun install --frozen-lockfile && bun run verify"
+            echo "git push origin main"
+            echo "gh workflow run fork-release.yml --repo ${GITHUB_REPOSITORY}"
+            echo '```'
+          } > "${body_file}"
+          existing="$(gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "\"${ISSUE_TITLE}\" in:title" --json number --jq '.[0].number // empty' || true)"
+          if [[ -n "${existing}" ]]; then
+            gh issue comment "${existing}" --repo "${GITHUB_REPOSITORY}" --body-file "${body_file}"
+          else
+            gh issue create --repo "${GITHUB_REPOSITORY}" --title "${ISSUE_TITLE}" --body-file "${body_file}"
+          fi
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.release == 'true'
+    uses: ./.github/workflows/fork-release.yml
+    with:
+      ref: main
+    permissions:
+      contents: write

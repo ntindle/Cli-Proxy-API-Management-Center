@@ -1,0 +1,116 @@
+name: fork-release
+
+# Builds management.html from this fork and publishes it as the latest GitHub release. The
+# factory's Gateway (CLIProxyAPI, remote-management.panel-github-repository pointing here)
+# downloads the latest release's management.html as its control panel every 3 hours.
+#
+# Tags are <upstream release>-ntindle.<n>, for example v1.29.3-ntindle.1: the upstream release the
+# build is based on, then a counter for fork-only releases on top of it. Releases created here use
+# the workflow token, so they never start upstream's tag-triggered release.yml as well.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or commit to build.
+        required: false
+        type: string
+        default: main
+  workflow_call:
+    inputs:
+      ref:
+        required: false
+        type: string
+        default: main
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'main' }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Pick the tag
+        id: tag
+        run: |
+          set -euo pipefail
+          existing="$(git tag --points-at HEAD --list 'v*-ntindle.*' | sed -n 1p)"
+          if [[ -n "${existing}" ]]; then
+            echo "HEAD is already released as ${existing}; nothing to do."
+            echo "skip=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          # The nearest plain upstream release; suffixed tags are old -dev builds or fork releases.
+          base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' HEAD)"
+          n=1
+          while git rev-parse --quiet --verify "refs/tags/${base}-ntindle.${n}" >/dev/null; do
+            n=$((n + 1))
+          done
+          echo "tag=${base}-ntindle.${n}" >> "${GITHUB_OUTPUT}"
+          echo "base=${base}" >> "${GITHUB_OUTPUT}"
+          echo "skip=false" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Node.js
+        if: steps.tag.outputs.skip == 'false'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Bun
+        if: steps.tag.outputs.skip == 'false'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.3'
+
+      - name: Install dependencies
+        if: steps.tag.outputs.skip == 'false'
+        run: bun install --frozen-lockfile
+
+      - name: Verify (tests, lint, build)
+        if: steps.tag.outputs.skip == 'false'
+        run: bun run verify
+
+      - name: Build the release page
+        if: steps.tag.outputs.skip == 'false'
+        env:
+          VERSION: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          bun run build
+          mv dist/index.html dist/management.html
+          ls -lh dist/management.html
+
+      - name: Publish
+        if: steps.tag.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          BASE: ${{ steps.tag.outputs.base }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          {
+            echo "Upstream ${BASE} with this fork's changes ([FORK.md](https://github.com/${GITHUB_REPOSITORY}/blob/${sha}/FORK.md)), built from ${sha}."
+            echo ""
+            echo "Fork commits on top of ${BASE}:"
+            echo ""
+            git log --no-merges --pretty=format:'- %h %s' "${BASE}..HEAD"
+          } > release-notes.md
+          gh release create "${TAG}" dist/management.html \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${sha}" \
+            --title "${TAG}" \
+            --notes-file release-notes.md \
+            --latest
