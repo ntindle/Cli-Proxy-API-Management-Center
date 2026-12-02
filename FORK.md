@@ -10,7 +10,7 @@ as `/management.html`.
 
 | Change | Why | Upstream |
 | --- | --- | --- |
-| A "Weekly Mythos limit" row on Claude cards (Quota and Auth Files pages) | Anthropic's `/api/oauth/usage` has no Mythos entry, so the panel never showed whether Mythos was still available on a credential. The row reads the window Mythos replies name (for example `7d_oi`) from the server's per-model reply headers (`model_quotas` in the credential list), only for credentials whose model list includes Mythos. The list is cached per connection for an hour; no Mythos request is sent. | sent upstream from `feat/claude-mythos-window` |
+| A "Weekly Mythos limit" row on Claude cards (Quota and Auth Files pages) | Anthropic's `/api/oauth/usage` has no Mythos entry, so the panel never showed whether Mythos was still available on a credential. The row reads the window Mythos replies name (for example `7d_oi`) from the server's per-model reply headers (`model_quotas` in the credential list), only for credentials whose model list includes Mythos. The list is cached per connection for an hour; no Mythos request is sent. Fork PR [#1](https://github.com/ntindle/Cli-Proxy-API-Management-Center/pull/1). | [router-for-me#604](https://github.com/router-for-me/Cli-Proxy-API-Management-Center/pull/604), open since 2026-12-02 |
 
 Everything else is upstream's. When upstream ships a change, this fork takes upstream's version and
 drops its own.
