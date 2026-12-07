@@ -52,6 +52,7 @@ jobs:
             echo "skip=true" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
+          git fetch --quiet --no-tags https://github.com/router-for-me/Cli-Proxy-API-Management-Center.git 'refs/tags/v*:refs/tags/v*'
           # The nearest plain upstream release; suffixed tags are old -dev builds or fork releases.
           base="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude '*-*' HEAD)"
           n=1
